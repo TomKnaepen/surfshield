@@ -51,40 +51,63 @@ enum Kind {
 /// Text output has injected credential values redacted; base64 output and saved
 /// files stay byte-exact.
 pub fn render(response: &FetchResponse, format: Format, max_chars: usize) -> RenderedBody {
-    let mut rendered = match format {
-        Format::Markdown => render_markdown(response, max_chars),
-        Format::Raw => render_raw(&response.body, max_chars),
+    let text = match format {
+        Format::Markdown => render_markdown(response),
+        Format::Raw => match std::str::from_utf8(&response.body) {
+            Ok(text) => Ok(text.to_string()),
+            Err(_) => return render_base64(&response.body, max_chars),
+        },
     };
-    if rendered.encoding == BodyEncoding::Text
-        && let Some(text) = &rendered.text
-    {
-        rendered.text = Some(crate::credentials::redact(text, &response.secrets));
-    }
-    rendered
-}
-
-fn render_markdown(response: &FetchResponse, max_chars: usize) -> RenderedBody {
-    let (mime, charset) = parse_content_type(response.content_type());
-    let kind = classify(&mime, &response.body);
-    let text = match kind {
-        Kind::Binary => {
+    let text = match text {
+        Ok(text) => text,
+        Err(note) => {
             return RenderedBody {
                 text: None,
                 encoding: BodyEncoding::Text,
                 truncated: false,
-                note: Some(format!(
-                    "binary content ({}); use format \"raw\" or save_to to get the bytes",
-                    if mime.is_empty() {
-                        "unknown type"
-                    } else {
-                        &mime
-                    }
-                )),
+                note: Some(note),
             };
         }
+    };
+    let text = if response.body_truncated {
+        response.secrets.redact_cut(&text)
+    } else {
+        response.secrets.redact(&text)
+    };
+    let (text, truncated) = truncate_chars(text, max_chars);
+    let (text, truncated) = if truncated {
+        (response.secrets.redact_cut(&text), true)
+    } else {
+        (text, false)
+    };
+    RenderedBody {
+        text: Some(text),
+        encoding: BodyEncoding::Text,
+        truncated,
+        note: (format == Format::Raw && truncated)
+            .then(|| "output truncated; use save_to for the full body".into()),
+    }
+}
+
+/// The body as text, or a note explaining why it has none (binary content).
+fn render_markdown(response: &FetchResponse) -> Result<String, String> {
+    let (mime, charset) = parse_content_type(response.content_type());
+    let kind = classify(&mime, &response.body);
+    Ok(match kind {
+        Kind::Binary => {
+            return Err(format!(
+                "binary content ({}); use format \"raw\" or save_to to get the bytes",
+                if mime.is_empty() {
+                    "unknown type"
+                } else {
+                    &mime
+                }
+            ));
+        }
         Kind::Html => {
+            // Redacted before conversion, which escapes characters such as `_`.
             let html = decode(&response.body, charset.as_deref());
-            html_to_markdown(&html)
+            html_to_markdown(&response.secrets.redact(&html))
         }
         Kind::Json => {
             let text = decode(&response.body, charset.as_deref());
@@ -94,44 +117,23 @@ fn render_markdown(response: &FetchResponse, max_chars: usize) -> RenderedBody {
                 .unwrap_or_else(|| text.into_owned())
         }
         Kind::Text => decode(&response.body, charset.as_deref()).into_owned(),
-    };
-    let (text, truncated) = truncate_chars(text, max_chars);
-    RenderedBody {
-        text: Some(text),
-        encoding: BodyEncoding::Text,
-        truncated,
-        note: None,
-    }
+    })
 }
 
-/// Returns the body byte-for-byte: as text when it is valid UTF-8, otherwise base64.
-fn render_raw(body: &[u8], max_chars: usize) -> RenderedBody {
-    match std::str::from_utf8(body) {
-        Ok(text) => {
-            let (text, truncated) = truncate_chars(text.to_string(), max_chars);
-            RenderedBody {
-                text: Some(text),
-                encoding: BodyEncoding::Text,
-                truncated,
-                note: truncated.then(|| "output truncated; use save_to for the full body".into()),
-            }
-        }
-        Err(_) => {
-            // Every 3 input bytes become 4 base64 characters.
-            let max_bytes = (max_chars / 4) * 3;
-            let truncated = body.len() > max_bytes;
-            let slice = if truncated { &body[..max_bytes] } else { body };
-            RenderedBody {
-                text: Some(base64::engine::general_purpose::STANDARD.encode(slice)),
-                encoding: BodyEncoding::Base64,
-                truncated,
-                note: Some(if truncated {
-                    "body is not valid UTF-8 and was base64-encoded; output truncated, use save_to for the full body".into()
-                } else {
-                    "body is not valid UTF-8 and was base64-encoded".into()
-                }),
-            }
-        }
+fn render_base64(body: &[u8], max_chars: usize) -> RenderedBody {
+    // Every 3 input bytes become 4 base64 characters.
+    let max_bytes = (max_chars / 4) * 3;
+    let truncated = body.len() > max_bytes;
+    let slice = if truncated { &body[..max_bytes] } else { body };
+    RenderedBody {
+        text: Some(base64::engine::general_purpose::STANDARD.encode(slice)),
+        encoding: BodyEncoding::Base64,
+        truncated,
+        note: Some(if truncated {
+            "body is not valid UTF-8 and was base64-encoded; output truncated, use save_to for the full body".into()
+        } else {
+            "body is not valid UTF-8 and was base64-encoded".into()
+        }),
     }
 }
 
@@ -330,6 +332,7 @@ fn write_file(path: &Path, data: &[u8], overwrite: bool) -> Result<(), SaveError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::Secrets;
 
     #[test]
     fn content_type_parsing() {
@@ -372,20 +375,61 @@ mod tests {
         assert!(!md.contains("alert"));
     }
 
+    fn response(body: &[u8], content_type: &str, secrets: &[&str]) -> FetchResponse {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::CONTENT_TYPE, content_type.parse().unwrap());
+        FetchResponse {
+            status: reqwest::StatusCode::OK,
+            final_url: url::Url::parse("https://example.com/").unwrap(),
+            redirects: Vec::new(),
+            headers,
+            body: body.to_vec(),
+            body_truncated: false,
+            secrets: Secrets::new(secrets.iter().map(|s| s.to_string())),
+        }
+    }
+
     #[test]
     fn raw_keeps_exact_text_and_base64_for_binary() {
         let html = "<!doctype html>\r\n<p>  exact  </p>\n";
-        let rendered = render_raw(html.as_bytes(), 1000);
+        let rendered = render(
+            &response(html.as_bytes(), "text/html", &[]),
+            Format::Raw,
+            1000,
+        );
         assert_eq!(rendered.text.as_deref(), Some(html));
         assert_eq!(rendered.encoding, BodyEncoding::Text);
 
         let binary = [0u8, 0xff, 0x10, 0x80];
-        let rendered = render_raw(&binary, 1000);
+        let rendered = render_base64(&binary, 1000);
         assert_eq!(rendered.encoding, BodyEncoding::Base64);
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(rendered.text.unwrap())
             .unwrap();
         assert_eq!(decoded, binary);
+    }
+
+    #[test]
+    fn secrets_are_redacted_before_truncation_and_markdown() {
+        let body = b"auth: Bearer tok_123456789 end";
+        for format in [Format::Markdown, Format::Raw] {
+            let rendered = render(
+                &response(body, "text/plain", &["tok_123456789"]),
+                format,
+                "auth: Bearer tok_1234".len(),
+            );
+            let text = rendered.text.unwrap();
+            assert!(rendered.truncated);
+            assert!(!text.contains("tok_1"), "{text}");
+        }
+        let rendered = render(
+            &response(b"<p>key tok_live_1</p>", "text/html", &["tok_live_1"]),
+            Format::Markdown,
+            1000,
+        );
+        let text = rendered.text.unwrap();
+        assert!(!text.contains("tok"), "{text}");
+        assert!(text.contains("REDACTED"), "{text}");
     }
 
     #[test]

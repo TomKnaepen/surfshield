@@ -167,7 +167,7 @@ impl Policy {
 
 /// `example.com` matches only that domain; `*.example.com` matches example.com
 /// and every subdomain of it.
-pub(crate) fn domain_matches(domain: &str, pattern: &str) -> bool {
+fn domain_matches(domain: &str, pattern: &str) -> bool {
     let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
     match pattern.strip_prefix("*.") {
         Some(base) => domain == base || domain.ends_with(&format!(".{base}")),

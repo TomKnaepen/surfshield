@@ -784,3 +784,70 @@ async fn missing_credential_variable_fails_before_sending() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn credentials_in_error_messages_are_redacted() {
+    let server = MockServer::start().await;
+    Mock::given(path("/submit"))
+        .respond_with(ResponseTemplate::new(307).insert_header(
+            "Location",
+            "https://other.example/cb?token=tok-123&enc=Bearer%20tok-123",
+        ))
+        .mount(&server)
+        .await;
+
+    let fetcher = credential_fetcher(&["127.0.0.1"], "Bearer ${API_TOKEN}");
+    let err = fetcher
+        .fetch_with_body(
+            Method::POST,
+            &format!("{}/submit", server.uri()),
+            &[],
+            Some(RequestBody::new("x", None)),
+        )
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(!message.contains("tok-123"), "{message}");
+    assert!(message.contains("[REDACTED]"), "{message}");
+}
+
+#[tokio::test]
+async fn literal_credential_headers_are_not_redacted() {
+    let server = MockServer::start().await;
+    Mock::given(path("/api"))
+        .and(header("accept", "application/json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw("{\"ok\": \"application/json\"}", "application/json"),
+        )
+        .mount(&server)
+        .await;
+
+    let mut config = local_config();
+    config.credentials = vec![surfshield::credentials::CredentialConfig {
+        domains: vec!["127.0.0.1".to_string()],
+        headers: [
+            ("Accept".to_string(), "application/json".to_string()),
+            (
+                "Authorization".to_string(),
+                "Bearer ${API_TOKEN}".to_string(),
+            ),
+        ]
+        .into(),
+        allow_http: true,
+    }];
+    let credentials = surfshield::credentials::Credentials::with_env(&config.credentials, |name| {
+        (name == "API_TOKEN").then(|| "tok-123".to_string())
+    })
+    .unwrap();
+    let fetcher = Fetcher::with_credentials(&config, credentials).unwrap();
+    let response = fetcher
+        .fetch(Method::GET, &format!("{}/api", server.uri()), &[])
+        .await
+        .unwrap();
+    assert_eq!(response.content_type(), Some("application/json"));
+    let text = output::render(&response, Format::Markdown, 100_000)
+        .text
+        .unwrap();
+    assert!(text.contains("\"ok\": \"application/json\""), "{text}");
+}

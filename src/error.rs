@@ -2,6 +2,8 @@ use std::net::IpAddr;
 
 use thiserror::Error;
 
+use crate::credentials::Secrets;
+
 #[derive(Debug, Error)]
 pub enum PolicyError {
     #[error("scheme {0:?} is not allowed")]
@@ -60,6 +62,9 @@ pub enum FetchError {
     MissingCredential { host: String, var: String },
     #[error("configured credential header {header} for {host} has an invalid value")]
     InvalidCredential { host: String, header: String },
+    /// Any other error whose message contained an injected credential.
+    #[error("{0}")]
+    Redacted(String),
     #[error("HTTP error: {0}")]
     Http(String),
 }
@@ -95,6 +100,16 @@ impl From<PolicyError> for FetchError {
 }
 
 impl FetchError {
+    pub fn redact(self, secrets: &Secrets) -> Self {
+        let message = self.to_string();
+        let redacted = secrets.redact(&message);
+        if redacted == message {
+            self
+        } else {
+            FetchError::Redacted(redacted)
+        }
+    }
+
     /// Turns a reqwest error into a [`FetchError`], surfacing policy violations raised
     /// inside the DNS resolver instead of a generic connect error.
     pub fn from_reqwest(err: reqwest::Error) -> Self {

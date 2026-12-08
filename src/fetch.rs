@@ -9,7 +9,7 @@ use reqwest::{Method, StatusCode};
 use url::Url;
 
 use crate::config::{Config, LimitsConfig};
-use crate::credentials::{self, Credentials};
+use crate::credentials::{Credentials, Secrets};
 use crate::error::{BlockedHost, FetchError, PolicyError};
 use crate::policy::Policy;
 
@@ -68,7 +68,7 @@ pub struct FetchResponse {
     /// Set when the body was cut off at `max_body_bytes`.
     pub body_truncated: bool,
     /// Credential values injected into this request, kept out of rendered output.
-    pub secrets: Vec<String>,
+    pub secrets: Secrets,
 }
 
 impl FetchResponse {
@@ -139,12 +139,21 @@ impl Fetcher {
         body: Option<RequestBody>,
     ) -> Result<FetchResponse, FetchError> {
         let secs = self.limits.total_timeout_secs;
-        tokio::time::timeout(
+        let mut secrets = Secrets::default();
+        let result = tokio::time::timeout(
             Duration::from_secs(secs),
-            self.fetch_inner(method, url, headers, body),
+            self.fetch_inner(method, url, headers, body, &mut secrets),
         )
         .await
-        .map_err(|_| FetchError::Timeout(secs))?
+        .map_err(|_| FetchError::Timeout(secs))
+        .and_then(|result| result);
+        match result {
+            Ok(mut response) => {
+                response.secrets = secrets;
+                Ok(response)
+            }
+            Err(e) => Err(e.redact(&secrets)),
+        }
     }
 
     async fn fetch_inner(
@@ -153,6 +162,7 @@ impl Fetcher {
         url: &str,
         headers: &[(String, String)],
         body: Option<RequestBody>,
+        secrets: &mut Secrets,
     ) -> Result<FetchResponse, FetchError> {
         let mut url = Url::parse(url)?;
         // POST, PUT and PATCH always carry a body, if only an empty one
@@ -174,7 +184,6 @@ impl Fetcher {
             }
         }
         let mut redirects = Vec::new();
-        let mut secrets = Vec::new();
 
         loop {
             self.policy.check_method(&method)?;
@@ -237,7 +246,7 @@ impl Fetcher {
 
             let status = response.status();
             let mut headers = response.headers().clone();
-            credentials::redact_headers(&mut headers, &secrets);
+            secrets.redact_headers(&mut headers);
             let (body, body_truncated) = if method == Method::HEAD {
                 (Vec::new(), false)
             } else {
@@ -250,7 +259,7 @@ impl Fetcher {
                 headers,
                 body,
                 body_truncated,
-                secrets,
+                secrets: Secrets::default(),
             });
         }
     }

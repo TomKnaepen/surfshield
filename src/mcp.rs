@@ -11,7 +11,6 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::config::Config;
-use crate::credentials;
 use crate::fetch::{FetchResponse, Fetcher, RequestBody};
 use crate::output::{self, Format};
 
@@ -313,7 +312,7 @@ fn header_pairs(headers: Option<BTreeMap<String, String>>) -> Vec<(String, Strin
 }
 
 fn response_metadata(response: &FetchResponse) -> serde_json::Value {
-    let redact = |u: &url::Url| credentials::redact(u.as_str(), &response.secrets);
+    let redact = |u: &url::Url| response.secrets.redact(u.as_str());
     json!({
         "status": response.status.as_u16(),
         "status_text": response.status.canonical_reason().unwrap_or(""),

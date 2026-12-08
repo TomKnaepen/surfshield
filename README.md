@@ -154,8 +154,9 @@ full IP check must keep applying, or a proxy that refuses internal addresses its
   access, or remove just `DELETE`; the other tools then return a policy error.
 - **Credentials**: headers from `[[credentials]]` are added by surfshield, so the AI never
   sees the secret (see [Credentials](#credentials)). They are evaluated again on every redirect hop
-  and only sent to hosts that match, over https unless `allow_http = true`. Their values are
-  replaced with `[REDACTED]` in response headers, redirect URLs and text output, and never logged.
+  and only sent to hosts that match, over https unless `allow_http = true`. Values that come
+  from environment variables are replaced with `[REDACTED]` in response headers, redirect URLs,
+  error messages and text output, and are never logged.
 - **Headers**: the AI may send headers, except `denied_request_headers` (default incl. `Host`,
   `Content-Length`, `Transfer-Encoding`, `Proxy-*`). CR/LF injection is refused; max. 50 headers and 8 KB.
 - **Limits**: max. body (10 MB), max. request body (1 MB), max. output (100,000 characters), connect timeout (5s) and total timeout (30s).
@@ -183,15 +184,19 @@ headers = { Authorization = "Bearer ${SLACK_TOKEN}" }
 ```
 
 - `domains` uses the `denied_domains` syntax: `*.slack.com` matches slack.com and its subdomains.
-  The first entry that matches the request's host is used.
-- `${NAME}` is replaced by environment variable `NAME` when the request is sent. If it is unset or
-  empty, the request fails with an error naming the variable; nothing is sent.
+  IP addresses (`10.0.0.1`, `::1`) and international domain names are accepted; a wildcard cannot
+  cover an IP address. The first entry that matches the request's host is used.
+- `${NAME}` is replaced by environment variable `NAME` when the request to a matching host is sent.
+  If it is unset or empty, that request fails with an error naming the variable and is not sent.
+  Credentials are looked up again on every redirect hop, so earlier hops have been sent by then.
 - An injected header replaces a header of the same name that the caller sets.
 - Only sent over https unless the entry has `allow_http = true`.
 - Applies to the MCP tools and the CLI alike. Variables come from the environment surfshield is
   started in; for the MCP server that is the client's environment plus any `claude mcp add -e`.
-- Any occurrence of an injected value (the full header value and each variable's value) in
-  response headers, redirect URLs or text output is replaced with `[REDACTED]`. Base64 output,
+- Any occurrence of a value from the environment (each variable's value, and the full header value
+  that contains it), as is or percent-encoded, in response headers, redirect URLs, error messages
+  or text output is replaced with `[REDACTED]`, also when the output is cut off in the middle of
+  it. Header values without `${NAME}` are not secret and are not redacted. Base64 output,
   `save_to` and `-o` files stay byte-exact and are not redacted.
 
 ## Development

@@ -43,7 +43,8 @@ download_dir = "./surfshield-downloads"
 
 # Headers surfshield adds itself to requests for matching hosts, so the AI client
 # never sees the secret. Values may reference environment variables as ${NAME};
-# a request to a matching host fails if a referenced variable is unset or empty.
+# only those are redacted from output. A request to a matching host fails if a
+# referenced variable is unset or empty.
 # domains uses the denied_domains syntax ("*.slack.com" covers slack.com too).
 # The first matching entry is used. Injected headers replace caller headers of
 # the same name and are only sent over https unless allow_http = true.

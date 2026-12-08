@@ -283,7 +283,7 @@ fn report_redirects(response: &FetchResponse) {
     if !response.redirects.is_empty() {
         eprintln!(
             "redirected to {}",
-            surfshield::credentials::redact(response.final_url.as_str(), &response.secrets)
+            response.secrets.redact(response.final_url.as_str())
         );
     }
 }
