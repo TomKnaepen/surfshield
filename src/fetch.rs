@@ -9,6 +9,7 @@ use reqwest::{Method, StatusCode};
 use url::Url;
 
 use crate::config::{Config, LimitsConfig};
+use crate::credentials::{self, Credentials};
 use crate::error::{BlockedHost, FetchError, PolicyError};
 use crate::policy::Policy;
 
@@ -66,6 +67,8 @@ pub struct FetchResponse {
     pub body: Vec<u8>,
     /// Set when the body was cut off at `max_body_bytes`.
     pub body_truncated: bool,
+    /// Credential values injected into this request, kept out of rendered output.
+    pub secrets: Vec<String>,
 }
 
 impl FetchResponse {
@@ -80,10 +83,15 @@ pub struct Fetcher {
     client: reqwest::Client,
     policy: Arc<Policy>,
     limits: LimitsConfig,
+    credentials: Credentials,
 }
 
 impl Fetcher {
     pub fn new(config: &Config) -> anyhow::Result<Self> {
+        Self::with_credentials(config, Credentials::new(&config.credentials)?)
+    }
+
+    pub fn with_credentials(config: &Config, credentials: Credentials) -> anyhow::Result<Self> {
         let policy = Arc::new(Policy::new(config.policy.clone(), config.limits.clone()));
         let mut builder = reqwest::Client::builder()
             // Redirects are followed manually so every hop passes the policy.
@@ -110,6 +118,7 @@ impl Fetcher {
             client,
             policy,
             limits: config.limits.clone(),
+            credentials,
         })
     }
 
@@ -165,14 +174,19 @@ impl Fetcher {
             }
         }
         let mut redirects = Vec::new();
+        let mut secrets = Vec::new();
 
         loop {
             self.policy.check_method(&method)?;
             self.policy.check_url(&url)?;
+            let injection = self.credentials.for_url(&url)?;
+            let mut hop_headers = request_headers.clone();
+            injection.apply(&mut hop_headers);
+            secrets.extend(injection.secrets);
             let mut request = self
                 .client
                 .request(method.clone(), url.clone())
-                .headers(request_headers.clone());
+                .headers(hop_headers);
             if let Some(body) = &body {
                 // reqwest leaves Content-Length out for an empty body.
                 if body.bytes.is_empty() {
@@ -222,7 +236,8 @@ impl Fetcher {
             }
 
             let status = response.status();
-            let headers = response.headers().clone();
+            let mut headers = response.headers().clone();
+            credentials::redact_headers(&mut headers, &secrets);
             let (body, body_truncated) = if method == Method::HEAD {
                 (Vec::new(), false)
             } else {
@@ -235,6 +250,7 @@ impl Fetcher {
                 headers,
                 body,
                 body_truncated,
+                secrets,
             });
         }
     }

@@ -53,6 +53,13 @@ pub enum FetchError {
          Send the request to that URL directly if it is intended"
     )]
     CrossOriginRedirect { method: String, url: String },
+    #[error(
+        "credentials for {host} need environment variable {var}, which is not set or empty; \
+         set it in the environment surfshield runs in"
+    )]
+    MissingCredential { host: String, var: String },
+    #[error("configured credential header {header} for {host} has an invalid value")]
+    InvalidCredential { host: String, header: String },
     #[error("HTTP error: {0}")]
     Http(String),
 }

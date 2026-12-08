@@ -5,7 +5,7 @@ use std::process::Stdio;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use wiremock::matchers::{body_json, body_string, method, path};
+use wiremock::matchers::{body_json, body_string, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 struct McpClient {
@@ -17,9 +17,14 @@ struct McpClient {
 
 impl McpClient {
     async fn start(config_path: &std::path::Path) -> Self {
+        Self::start_with_env(config_path, &[]).await
+    }
+
+    async fn start_with_env(config_path: &std::path::Path, envs: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_surfshield"))
             .args(["serve", "--config"])
             .arg(config_path)
+            .envs(envs.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -258,4 +263,43 @@ async fn mcp_tools_end_to_end() {
     let meta: Value = serde_json::from_str(text(&result, 0)).unwrap();
     assert_eq!(meta["status"], 200);
     assert_eq!(meta["content_type"], "text/html; charset=utf-8");
+}
+
+#[tokio::test]
+async fn mcp_injects_credentials_without_exposing_them() {
+    let server = MockServer::start().await;
+    Mock::given(path("/api"))
+        .and(header("authorization", "Bearer tok-mcp-456"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-echo", "tok-mcp-456")
+                .set_body_raw("{\"echo\": \"Bearer tok-mcp-456\"}", "application/json"),
+        )
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("surfshield.toml");
+    std::fs::write(
+        &config_path,
+        "[policy]\nallow_private_ips = true\n\n\
+         [[credentials]]\ndomains = [\"127.0.0.1\"]\nallow_http = true\n\
+         headers = { Authorization = \"Bearer ${SURFSHIELD_TEST_TOKEN}\" }\n",
+    )
+    .unwrap();
+
+    let mut client =
+        McpClient::start_with_env(&config_path, &[("SURFSHIELD_TEST_TOKEN", "tok-mcp-456")]).await;
+    let api = format!("{}/api", server.uri());
+    for format in ["markdown", "raw"] {
+        let result = client
+            .call("fetch_url", json!({"url": api, "format": format}))
+            .await;
+        assert_ne!(result["isError"], true);
+        let meta: Value = serde_json::from_str(text(&result, 0)).unwrap();
+        assert_eq!(meta["status"], 200);
+        let output = serde_json::to_string(&result).unwrap();
+        assert!(!output.contains("tok-mcp-456"), "{output}");
+        assert!(output.contains("[REDACTED]"));
+    }
 }

@@ -4,6 +4,8 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 use url::{Host, Url};
 
+use crate::credentials::{CredentialConfig, Credentials};
+
 /// Methods that can be sent, and the default for `allowed_methods`.
 pub const SUPPORTED_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 
@@ -14,6 +16,7 @@ pub struct Config {
     pub limits: LimitsConfig,
     pub http: HttpConfig,
     pub download: DownloadConfig,
+    pub credentials: Vec<CredentialConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,6 +147,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        Credentials::new(&self.credentials)?;
         if let Some(proxy) = &self.http.proxy {
             validate_proxy(proxy)?;
         }

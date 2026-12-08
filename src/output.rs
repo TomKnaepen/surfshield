@@ -48,11 +48,19 @@ enum Kind {
     Binary,
 }
 
+/// Text output has injected credential values redacted; base64 output and saved
+/// files stay byte-exact.
 pub fn render(response: &FetchResponse, format: Format, max_chars: usize) -> RenderedBody {
-    match format {
+    let mut rendered = match format {
         Format::Markdown => render_markdown(response, max_chars),
         Format::Raw => render_raw(&response.body, max_chars),
+    };
+    if rendered.encoding == BodyEncoding::Text
+        && let Some(text) = &rendered.text
+    {
+        rendered.text = Some(crate::credentials::redact(text, &response.secrets));
     }
+    rendered
 }
 
 fn render_markdown(response: &FetchResponse, max_chars: usize) -> RenderedBody {

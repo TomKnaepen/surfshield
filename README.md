@@ -152,6 +152,10 @@ full IP check must keep applying, or a proxy that refuses internal addresses its
   if you want that, send the request there explicitly yourself.
 - **Methods**: `allowed_methods` (default all six). Restrict to `["GET", "HEAD"]` for read-only
   access, or remove just `DELETE`; the other tools then return a policy error.
+- **Credentials**: headers from `[[credentials]]` are added by surfshield, so the AI never
+  sees the secret (see [Credentials](#credentials)). They are evaluated again on every redirect hop
+  and only sent to hosts that match, over https unless `allow_http = true`. Their values are
+  replaced with `[REDACTED]` in response headers, redirect URLs and text output, and never logged.
 - **Headers**: the AI may send headers, except `denied_request_headers` (default incl. `Host`,
   `Content-Length`, `Transfer-Encoding`, `Proxy-*`). CR/LF injection is refused; max. 50 headers and 8 KB.
 - **Limits**: max. body (10 MB), max. request body (1 MB), max. output (100,000 characters), connect timeout (5s) and total timeout (30s).
@@ -166,6 +170,29 @@ See [surfshield.example.toml](surfshield.example.toml). Search order: `--config`
 `~/.config/surfshield/config.toml`; without a file the defaults apply.
 
 Logging goes to stderr; set the level with `SURFSHIELD_LOG=info`.
+
+### Credentials
+
+API tokens can stay out of the AI's context: surfshield adds them itself to requests for
+matching hosts.
+
+```toml
+[[credentials]]
+domains = ["*.slack.com"]
+headers = { Authorization = "Bearer ${SLACK_TOKEN}" }
+```
+
+- `domains` uses the `denied_domains` syntax: `*.slack.com` matches slack.com and its subdomains.
+  The first entry that matches the request's host is used.
+- `${NAME}` is replaced by environment variable `NAME` when the request is sent. If it is unset or
+  empty, the request fails with an error naming the variable; nothing is sent.
+- An injected header replaces a header of the same name that the caller sets.
+- Only sent over https unless the entry has `allow_http = true`.
+- Applies to the MCP tools and the CLI alike. Variables come from the environment surfshield is
+  started in; for the MCP server that is the client's environment plus any `claude mcp add -e`.
+- Any occurrence of an injected value (the full header value and each variable's value) in
+  response headers, redirect URLs or text output is replaced with `[REDACTED]`. Base64 output,
+  `save_to` and `-o` files stay byte-exact and are not redacted.
 
 ## Development
 

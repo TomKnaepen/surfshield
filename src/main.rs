@@ -281,7 +281,10 @@ fn parse_headers(raw: &[String]) -> anyhow::Result<Vec<(String, String)>> {
 
 fn report_redirects(response: &FetchResponse) {
     if !response.redirects.is_empty() {
-        eprintln!("redirected to {}", response.final_url);
+        eprintln!(
+            "redirected to {}",
+            surfshield::credentials::redact(response.final_url.as_str(), &response.secrets)
+        );
     }
 }
 

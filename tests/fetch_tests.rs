@@ -650,3 +650,137 @@ async fn delete_is_not_repeated_at_another_origin() {
         "{err}"
     );
 }
+
+fn credential_fetcher(server_hosts: &[&str], value: &str) -> Fetcher {
+    let mut config = local_config();
+    config.credentials = vec![surfshield::credentials::CredentialConfig {
+        domains: server_hosts.iter().map(|h| h.to_string()).collect(),
+        headers: [("Authorization".to_string(), value.to_string())].into(),
+        allow_http: true,
+    }];
+    let credentials = surfshield::credentials::Credentials::with_env(&config.credentials, |name| {
+        (name == "API_TOKEN").then(|| "tok-123".to_string())
+    })
+    .unwrap();
+    Fetcher::with_credentials(&config, credentials).unwrap()
+}
+
+#[tokio::test]
+async fn credentials_are_injected_and_win_over_caller_headers() {
+    let server = MockServer::start().await;
+    Mock::given(path("/api"))
+        .and(header("authorization", "Bearer tok-123"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .mount(&server)
+        .await;
+
+    let fetcher = credential_fetcher(&["127.0.0.1"], "Bearer ${API_TOKEN}");
+    let url = format!("{}/api", server.uri());
+    let response = fetcher.fetch(Method::GET, &url, &[]).await.unwrap();
+    assert_eq!(response.body, b"ok");
+
+    let caller = vec![("Authorization".to_string(), "Bearer mine".to_string())];
+    let response = fetcher.fetch(Method::GET, &url, &caller).await.unwrap();
+    assert_eq!(response.body, b"ok");
+}
+
+#[tokio::test]
+async fn credentials_are_not_injected_for_other_hosts() {
+    let server = MockServer::start().await;
+    Mock::given(path("/api"))
+        .and(header_exists("authorization"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let fetcher = credential_fetcher(&["api.example.com"], "Bearer ${API_TOKEN}");
+    let response = fetcher
+        .fetch(Method::GET, &format!("{}/api", server.uri()), &[])
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200);
+}
+
+#[tokio::test]
+async fn credentials_are_not_sent_after_redirect_to_non_matching_host() {
+    let origin = MockServer::start().await;
+    let other = MockServer::start().await;
+    // "localhost" reaches the second server without matching the "127.0.0.1" entry.
+    let other_url = other.uri().replace("127.0.0.1", "localhost");
+    Mock::given(path("/start"))
+        .and(header("authorization", "Bearer tok-123"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("Location", format!("{other_url}/landing")),
+        )
+        .mount(&origin)
+        .await;
+    Mock::given(path("/landing"))
+        .and(header_exists("authorization"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("leaked"))
+        .mount(&other)
+        .await;
+    Mock::given(path("/landing"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("clean"))
+        .mount(&other)
+        .await;
+
+    let fetcher = credential_fetcher(&["127.0.0.1"], "Bearer ${API_TOKEN}");
+    let response = fetcher
+        .fetch(Method::GET, &format!("{}/start", origin.uri()), &[])
+        .await
+        .unwrap();
+    assert_eq!(response.redirects.len(), 1);
+    assert_eq!(response.body, b"clean");
+}
+
+#[tokio::test]
+async fn echoed_credentials_are_redacted() {
+    let server = MockServer::start().await;
+    Mock::given(path("/echo"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-echo", "Bearer tok-123")
+                .set_body_raw(
+                    "{\"auth\": \"Bearer tok-123\", \"token\": \"tok-123\"}",
+                    "application/json",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let fetcher = credential_fetcher(&["127.0.0.1"], "Bearer ${API_TOKEN}");
+    let response = fetcher
+        .fetch(Method::GET, &format!("{}/echo", server.uri()), &[])
+        .await
+        .unwrap();
+    assert_eq!(response.headers["x-echo"], "[REDACTED]");
+    for format in [Format::Markdown, Format::Raw] {
+        let text = output::render(&response, format, 100_000).text.unwrap();
+        assert!(!text.contains("tok-123"), "{text}");
+        assert!(text.contains("[REDACTED]"));
+    }
+}
+
+#[tokio::test]
+async fn missing_credential_variable_fails_before_sending() {
+    let server = MockServer::start().await;
+    Mock::given(path("/api"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let fetcher = credential_fetcher(&["127.0.0.1"], "Bearer ${UNSET_TOKEN}");
+    let err = fetcher
+        .fetch(Method::GET, &format!("{}/api", server.uri()), &[])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, FetchError::MissingCredential { var, .. } if var == "UNSET_TOKEN"),
+        "{err}"
+    );
+}
